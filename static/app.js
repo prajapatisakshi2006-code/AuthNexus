@@ -19,7 +19,7 @@ function feedback(message = '', error = false) { const el = $('#auth-feedback');
 function showMode(mode) {
   state.mode = mode; $('#auth-tabs').classList.toggle('hidden', mode === 'twofa'); $('#twofa-panel').classList.toggle('hidden', mode !== 'twofa'); $('#auth-form').classList.toggle('hidden', mode === 'twofa');
   if (mode !== 'twofa') { $('#auth-title').textContent = mode === 'login' ? 'Welcome back' : 'Create your account'; $('#auth-subtitle').textContent = mode === 'login' ? 'Sign in to your secure workspace.' : 'Start with a stronger layer of identity security.'; $$('.tab').forEach(tab => tab.classList.toggle('active', tab.dataset.mode === mode)); $('#password').autocomplete = mode === 'login' ? 'current-password' : 'new-password'; $('#password').placeholder = mode === 'login' ? 'Enter your password' : 'Create a strong password'; $('#password-label').firstChild.textContent = mode === 'login' ? 'Password' : 'Create password'; $('#login-options').classList.toggle('hidden', mode !== 'login'); $('#submit-auth span').textContent = mode === 'login' ? 'Sign in securely' : 'Create secure account'; $('#strength-wrap').classList.toggle('hidden', mode !== 'register'); }
-  feedback(''); $('#resend-verification').classList.add('hidden');
+  feedback(''); $('#resend-verification').classList.toggle('hidden', mode !== 'login');
 }
 function localStrength(password) {
   const checks = [password.length >= 12, password.length <= 128, /[a-z]/.test(password), /[A-Z]/.test(password), /\d/.test(password), /[^A-Za-z0-9]/.test(password)];
@@ -82,13 +82,15 @@ function navigate(page) {
 }
 async function processLink() {
   const params = new URLSearchParams(location.hash.slice(1)); const verify = params.get('verify'), reset = params.get('reset');
-  if (!verify && !reset) return;
+  if (!verify && !reset) return '';
   history.replaceState({}, '', '/');
-  if (verify) { try { const result = await api('/api/verify-email', {method:'POST', body:JSON.stringify({token:verify})}); feedback(result.message); } catch (error) { feedback(error.message, true); } }
+  let notice = '';
+  if (verify) { try { const result = await api('/api/verify-email', {method:'POST', body:JSON.stringify({token:verify})}); notice = result.message; } catch (error) { notice = error.message; } }
   if (reset) {
     modalShell('Choose a new password', 'Use a strong password you do not use on other services.', '<form id="reset-form" class="form-stack"><label>New password<div class="input-wrap"><input type="password" name="password" autocomplete="new-password" minlength="12" maxlength="128" placeholder="At least 12 characters" required></div></label><button class="primary-button" type="submit">Update password</button><div class="modal-feedback"></div></form>');
-    $('#reset-form').addEventListener('submit', async e => { e.preventDefault(); const password = new FormData(e.currentTarget).get('password'); try { const result = await api('/api/reset-password', {method:'POST', body:JSON.stringify({token:reset,password})}); closeModal(); feedback(result.message); showMode('login'); } catch (error) { $('.modal-feedback').textContent = error.message; } });
+    $('#reset-form').addEventListener('submit', async e => { e.preventDefault(); const password = new FormData(e.currentTarget).get('password'); try { const result = await api('/api/reset-password', {method:'POST', body:JSON.stringify({token:reset,password})}); closeModal(); signOutLocal(); feedback(result.message); } catch (error) { $('.modal-feedback').textContent = error.message; } });
   }
+  return notice;
 }
 
 document.addEventListener('click', async e => {
@@ -121,8 +123,10 @@ $('.notification').addEventListener('click', () => navigate('activity'));
 $('#resend-verification').addEventListener('click', async () => { try { const result = await api('/api/resend-verification',{method:'POST',body:JSON.stringify({email:state.pendingEmail || $('#email').value.trim()})}); feedback(result.message); } catch (error) { feedback(error.message,true); } });
 
 (async function init() {
-  try { await api('/api/csrf'); const user = await api('/api/me'); showDashboard(user); }
-  catch { showMode('login'); await processLink(); }
+  try { await api('/api/csrf'); } catch {}
+  const linkNotice = await processLink();
+  try { const user = await api('/api/me'); showDashboard(user); }
+  catch { showMode('login'); if (linkNotice) feedback(linkNotice); }
 })();
 setInterval(() => {
   if (!state.user || document.hidden) return;

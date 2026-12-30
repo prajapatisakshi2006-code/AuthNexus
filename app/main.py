@@ -8,10 +8,11 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy.orm import Session
+from sqlalchemy import text
 import pyotp
 from .db import Base, engine, get_db, SessionLocal
-from .models import AuthSession, LoginAttempt, LoginChallenge, OneTimeToken, SecurityEvent, User, utcnow
-from .security import aware, decrypt_totp_secret, digest, encrypt_totp_secret, hash_password, new_token, now, password_issues, session_seconds, verify_password, send_email
+from .models import AuthSession, EmailDeliveryAttempt, LoginAttempt, LoginChallenge, OneTimeToken, SecurityEvent, User, utcnow
+from .security import EmailDeliveryError, EmailRateLimitError, aware, decrypt_totp_secret, digest, encrypt_totp_secret, hash_password, new_token, now, password_issues, session_seconds, verify_password, send_email
 
 Base.metadata.create_all(bind=engine)
 app = FastAPI(title="AuthNexus", version="1.0.0", docs_url="/api/docs" if os.getenv("APP_ENV") != "production" else None)
@@ -81,13 +82,33 @@ def issue_session(db: Session, user: User, request: Request, response: Response,
     response.set_cookie(CSRF_COOKIE, csrf, httponly=False, secure=COOKIE_SECURE, samesite="lax", max_age=seconds, path="/")
     return auth
 
-def store_one_time(db, user, purpose, subject, link_path):
+def store_one_time(db, user, purpose, subject, link_path, ip_address):
+    cutoff = utcnow() - timedelta(hours=1)
+    by_email = db.query(EmailDeliveryAttempt).filter(
+        EmailDeliveryAttempt.email == user.email,
+        EmailDeliveryAttempt.purpose == purpose,
+        EmailDeliveryAttempt.created_at >= cutoff).count()
+    by_ip = db.query(EmailDeliveryAttempt).filter(
+        EmailDeliveryAttempt.ip_address == ip_address,
+        EmailDeliveryAttempt.created_at >= cutoff).count()
+    if by_email >= 3 or by_ip >= 10:
+        raise EmailRateLimitError("Email delivery rate limit reached")
+    attempt = EmailDeliveryAttempt(email=user.email, purpose=purpose, ip_address=ip_address)
+    db.add(attempt); db.commit()
     raw = new_token()
     db.query(OneTimeToken).filter_by(user_id=user.id, purpose=purpose).delete()
     db.add(OneTimeToken(user_id=user.id, purpose=purpose, token_hash=digest(raw), expires_at=utcnow() + timedelta(minutes=30)))
     db.commit()
-    base = os.getenv("APP_BASE_URL", "http://localhost:8000").rstrip("/")
-    send_email(user.email, subject, f"Use this secure link within 30 minutes:\n\n{base}/#{link_path}={raw}\n\nIf you did not request this, you can ignore this message.")
+    base = (os.getenv("APP_BASE_URL") or os.getenv("RENDER_EXTERNAL_URL") or "http://localhost:8000").rstrip("/")
+    if os.getenv("APP_ENV") == "production" and not base.startswith("https://"):
+        db.query(OneTimeToken).filter_by(token_hash=digest(raw)).delete(); db.commit()
+        raise EmailDeliveryError("APP_BASE_URL must use HTTPS in production")
+    try:
+        send_email(user.email, subject, f"Use this secure link within 30 minutes:\n\n{base}/#{link_path}={raw}\n\nIf you did not request this, you can ignore this message.")
+    except EmailDeliveryError:
+        db.query(OneTimeToken).filter_by(token_hash=digest(raw)).delete(); attempt.delivered = False; db.commit()
+        raise
+    attempt.delivered = True; db.commit()
 
 @app.middleware("http")
 async def security_headers(request: Request, call_next):
@@ -97,11 +118,19 @@ async def security_headers(request: Request, call_next):
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
     response.headers["Content-Security-Policy"] = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
-    if request.url.scheme == "https": response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    if request.url.scheme == "https" or os.getenv("APP_ENV") == "production": response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     return response
 
 @app.get("/")
 def home(): return FileResponse(STATIC_DIR / "index.html")
+
+@app.get("/healthz")
+def healthz(db: Session = Depends(get_db)):
+    try:
+        db.execute(text("SELECT 1"))
+        return {"status": "ok"}
+    except Exception:
+        raise HTTPException(503, "Service not ready")
 
 @app.get("/api/csrf")
 def get_csrf(request: Request, response: Response):
@@ -118,9 +147,9 @@ def register(body: Credentials, request: Request, db: Session = Depends(get_db))
     user = User(email=email, password_hash=hash_password(body.password), role="admin" if email == os.getenv("ADMIN_EMAIL", "").lower() and os.getenv("ADMIN_EMAIL") else "user")
     db.add(user); db.flush(); event(db, user.id, "account", "Account created", "Complete email verification to activate sign-in", "info", client_ip(request)); db.commit()
     delivered = True
-    try: store_one_time(db, user, "verify", "Verify your AuthNexus email", "verify")
-    except Exception: delivered = False
-    message = "Account created. Check your email for a verification link." if delivered else "Account created, but email delivery is unavailable. Configure SMTP, then use Resend verification to activate the account."
+    try: store_one_time(db, user, "verify", "Verify your AuthNexus email", "verify", client_ip(request))
+    except EmailDeliveryError: delivered = False
+    message = "Account created. Check your email for a verification link." if delivered else "Account created, but verification email delivery failed. Check the email service settings, then resend the verification email."
     return {"message": message, "email_delivery": delivered}
 
 @app.post("/api/resend-verification")
@@ -129,9 +158,9 @@ def resend(body: EmailBody, request: Request, db: Session = Depends(get_db)):
     email = str(body.email).lower()
     user = db.query(User).filter_by(email=email, verified=False).first()
     if user:
-        try: store_one_time(db, user, "verify", "Verify your AuthNexus email", "verify")
-        except Exception: pass
-    return {"message": "If the account needs verification, a new link has been sent."}
+        try: store_one_time(db, user, "verify", "Verify your AuthNexus email", "verify", client_ip(request))
+        except EmailDeliveryError: pass
+    return {"message": "If the account exists, needs verification, and is within the send limit, a verification email will be sent."}
 
 @app.post("/api/verify-email")
 def verify_email(body: TokenBody, request: Request, db: Session = Depends(get_db)):
@@ -196,8 +225,8 @@ def login_2fa(body: LoginCodeBody, request: Request, response: Response, db: Ses
 def forgot(body: EmailBody, request: Request, db: Session = Depends(get_db)):
     csrf_check(request); user = db.query(User).filter_by(email=str(body.email).lower()).first()
     if user:
-        try: store_one_time(db, user, "reset", "Reset your AuthNexus password", "reset")
-        except Exception: pass
+        try: store_one_time(db, user, "reset", "Reset your AuthNexus password", "reset", client_ip(request))
+        except EmailDeliveryError: pass
     return {"message": "If an account exists for that email, password reset instructions have been sent."}
 
 @app.post("/api/reset-password")
